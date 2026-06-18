@@ -19,18 +19,93 @@ def _suppress_output():
     return contextlib.redirect_stdout(io.StringIO())
 
 
+# --------------------------------------------------------------------------- #
+# Swappable community-detection engines (kg).                                  #
+# Each engine maps a (deterministically rebuilt) graph -> {node_id: cid}.      #
+# The active engine is chosen by the GRAPHIFY_PARTITIONER env var; default      #
+# "auto" reproduces graphify's historical behaviour exactly (Leiden→Louvain).  #
+# kg sets this var from graphify-out/.kg_objective.json. Add an engine = one    #
+# function + an entry in _ENGINES.                                              #
+# --------------------------------------------------------------------------- #
+def _enumerate(communities) -> dict[str, int]:
+    return {node: cid for cid, nodes in enumerate(communities) for node in nodes}
+
+
+def _run_leiden(stable: nx.Graph, resolution: float) -> dict[str, int]:
+    """graspologic Leiden with output suppressed (ANSI codes corrupt PS 5.1, issue #19)."""
+    from graspologic.partition import leiden
+    lsig = inspect.signature(leiden).parameters
+    kwargs: dict = {}
+    if "random_seed" in lsig:
+        kwargs["random_seed"] = 42
+    if "trials" in lsig:
+        kwargs["trials"] = 1
+    if "resolution" in lsig:
+        kwargs["resolution"] = resolution
+    old_stderr = sys.stderr
+    try:
+        sys.stderr = io.StringIO()
+        with _suppress_output():
+            result = leiden(stable, **kwargs)
+    finally:
+        sys.stderr = old_stderr
+    return result
+
+
+def _engine_louvain(stable: nx.Graph, resolution: float) -> dict[str, int]:
+    # Inspect kwargs to stay compatible across NetworkX versions — max_level
+    # was added in a later release and prevents hangs on large sparse graphs.
+    kwargs: dict = {"seed": 42, "threshold": 1e-4, "resolution": resolution}
+    if "max_level" in inspect.signature(nx.community.louvain_communities).parameters:
+        kwargs["max_level"] = 10
+    return _enumerate(nx.community.louvain_communities(stable, **kwargs))
+
+
+def _engine_greedy_modularity(stable: nx.Graph, resolution: float) -> dict[str, int]:
+    return _enumerate(nx.community.greedy_modularity_communities(stable, resolution=resolution))
+
+
+def _engine_label_prop(stable: nx.Graph, resolution: float) -> dict[str, int]:
+    return _enumerate(nx.community.asyn_lpa_communities(stable, seed=42))
+
+
+def _engine_leiden(stable: nx.Graph, resolution: float) -> dict[str, int]:
+    try:
+        return _run_leiden(stable, resolution)
+    except ImportError:
+        sys.stderr.write("[graphify] GRAPHIFY_PARTITIONER=leiden but graspologic is not "
+                         "installed; falling back to louvain.\n")
+        return _engine_louvain(stable, resolution)
+
+
+def _engine_auto(stable: nx.Graph, resolution: float) -> dict[str, int]:
+    """Leiden if available, else Louvain — graphify's original default."""
+    try:
+        return _run_leiden(stable, resolution)
+    except ImportError:
+        return _engine_louvain(stable, resolution)
+
+
+_ENGINES = {
+    "auto": _engine_auto,
+    "louvain": _engine_louvain,
+    "greedy_modularity": _engine_greedy_modularity,
+    "label_prop": _engine_label_prop,
+    "leiden": _engine_leiden,
+}
+
+
 def _partition(G: nx.Graph, resolution: float = 1.0) -> dict[str, int]:
     """Run community detection. Returns {node_id: community_id}.
 
-    Tries Leiden (graspologic) first — best quality.
-    Falls back to Louvain (built into networkx) if graspologic is not installed.
+    The engine is selected by the GRAPHIFY_PARTITIONER env var (default "auto" =
+    Leiden→Louvain, the historical behaviour). See _ENGINES for the choices.
 
     resolution > 1.0 → more, smaller communities.
     resolution < 1.0 → fewer, larger communities.
-
-    Output from graspologic is suppressed to prevent ANSI escape codes
-    from corrupting terminal scroll buffers on Windows PowerShell 5.1.
     """
+    import os
+
     stable = nx.Graph()
     stable.add_nodes_from(sorted(G.nodes(), key=str))
     edge_rows = sorted(
@@ -44,37 +119,8 @@ def _partition(G: nx.Graph, resolution: float = 1.0) -> dict[str, int]:
     for src, tgt, attrs in edge_rows:
         stable.add_edge(src, tgt, **attrs)
 
-    try:
-        from graspologic.partition import leiden
-        lsig = inspect.signature(leiden).parameters
-        kwargs: dict = {}
-        if "random_seed" in lsig:
-            kwargs["random_seed"] = 42
-        if "trials" in lsig:
-            kwargs["trials"] = 1
-        if "resolution" in lsig:
-            kwargs["resolution"] = resolution
-        # Suppress graspologic output to prevent ANSI escape codes from
-        # corrupting PowerShell 5.1 scroll buffer (issue #19)
-        old_stderr = sys.stderr
-        try:
-            sys.stderr = io.StringIO()
-            with _suppress_output():
-                result = leiden(stable, **kwargs)
-        finally:
-            sys.stderr = old_stderr
-        return result
-    except ImportError:
-        pass
-
-    # Fallback: networkx louvain (available since networkx 2.7).
-    # Inspect kwargs to stay compatible across NetworkX versions — max_level
-    # was added in a later release and prevents hangs on large sparse graphs.
-    kwargs: dict = {"seed": 42, "threshold": 1e-4, "resolution": resolution}
-    if "max_level" in inspect.signature(nx.community.louvain_communities).parameters:
-        kwargs["max_level"] = 10
-    communities = nx.community.louvain_communities(stable, **kwargs)
-    return {node: cid for cid, nodes in enumerate(communities) for node in nodes}
+    name = (os.environ.get("GRAPHIFY_PARTITIONER", "auto") or "auto").strip()
+    return _ENGINES.get(name, _engine_auto)(stable, resolution)
 
 
 _MAX_COMMUNITY_FRACTION = 0.25   # communities larger than 25% of graph get split
